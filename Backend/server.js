@@ -151,13 +151,16 @@ function genererMotDePasseTemp() {
     return pass;
 }
 
-// ============= MIDDLEWARE : VÉRIFICATION QUOTA IA (3 QST / JOUR) =============
+// ============= MIDDLEWARE : VÉRIFICATION QUOTA IA (3 PUBLIC / 15 PARTENAIRES) =============
+const LIMITE_PUBLIC_JOUR = 3;
+const LIMITE_PARTENAIRE_JOUR = 15;
+
 async function verifierQuotaIA(req, res, next) {
-    const { userId } = req.body; 
+    const { userId } = req.body;
 
     if (!userId) {
-        return res.status(403).json({ 
-            answer: "Vous devez être connecté pour poser des questions à Coach Sylvie. Les comptes publics ont droit à 3 questions par jour !" 
+        return res.status(403).json({
+            answer: `Vous devez être connecté pour poser des questions à Coach Sylvie. Les comptes publics ont droit à ${LIMITE_PUBLIC_JOUR} questions par jour !`
         });
     }
 
@@ -171,14 +174,14 @@ async function verifierQuotaIA(req, res, next) {
 
         const user = results[0];
         const ecoleId = user.ecole_id || 1;
+        const estPartenaire = ecoleId !== 1;
+        const limiteJour = estPartenaire ? LIMITE_PARTENAIRE_JOUR : LIMITE_PUBLIC_JOUR;
 
-        if (ecoleId !== 1) {
-            req.userContext = { userId: user.id, ecoleId: ecoleId };
-            return next();
-        }
-
-        const aujourdhui = new Date().toISOString().split('T')[0];
-        const dateDerniere = user.date_derniere_question ? new Date(user.date_derniere_question).toISOString().split('T')[0] : null;
+        // Date du jour au format YYYY-MM-DD (fuseau Brazzaville / UTC+1)
+        const aujourdhui = new Date(Date.now() + 3600 * 1000).toISOString().split('T')[0];
+        const dateDerniere = user.date_derniere_question
+            ? new Date(new Date(user.date_derniere_question).getTime() + 3600 * 1000).toISOString().split('T')[0]
+            : null;
 
         let questionsAujourdhui = user.questions_posees_aujourdhui || 0;
 
@@ -186,22 +189,34 @@ async function verifierQuotaIA(req, res, next) {
             questionsAujourdhui = 0;
         }
 
-        if (questionsAujourdhui >= 3) {
-            return res.status(429).json({ 
-                answer: "Limite atteinte ! Vous avez posé vos 3 questions gratuites aujourd'hui. Demandez à votre établissement de rejoindre MathsCollege pour débloquer l'accès illimité !" 
-            });
+        if (questionsAujourdhui >= limiteJour) {
+            const messageLimite = estPartenaire
+                ? `Limite atteinte ! Vous avez posé vos ${limiteJour} questions autorisées aujourd'hui avec Coach Sylvie. Revenez demain pour continuer.`
+                : `Limite atteinte ! Vous avez posé vos ${limiteJour} questions gratuites aujourd'hui. Demandez à votre établissement de rejoindre MathsCollege pour passer à ${LIMITE_PARTENAIRE_JOUR} questions par jour !`;
+
+            return res.status(429).json({ answer: messageLimite });
         }
 
+        const nouveauTotal = questionsAujourdhui + 1;
         const updateSql = "UPDATE users SET questions_posees_aujourdhui = ?, date_derniere_question = ? WHERE id = ?";
-        await db.query(updateSql, [questionsAujourdhui + 1, aujourdhui, user.id]);
-        
-        req.userContext = { userId: user.id, ecoleId: ecoleId };
+        await db.query(updateSql, [nouveauTotal, aujourdhui, user.id]);
+
+        req.userContext = {
+            userId: user.id,
+            ecoleId: ecoleId,
+            estPartenaire: estPartenaire,
+            limiteJour: limiteJour,
+            questionsPosees: nouveauTotal,
+            questionsRestantes: limiteJour - nouveauTotal
+        };
+
         next();
     } catch (error) {
         console.error("Erreur serveur quotas :", error);
         res.status(500).json({ answer: "Erreur lors du traitement des quotas." });
     }
 }
+
 
 // ============= ROUTE IA =============
 async function callGeminiWithRetry(model, prompt, retries = 2, delay = 1000) {
