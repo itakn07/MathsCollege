@@ -156,17 +156,20 @@ const LIMITE_PUBLIC_JOUR = 3;
 const LIMITE_PARTENAIRE_JOUR = 15;
 
 async function verifierQuotaIA(req, res, next) {
-    const { userId } = req.body;
+    // TEMPORAIRE : à remplacer par l'ID issu de la session ou du token JWT
+    const { userId } = req.body || {};
 
     if (!userId) {
-        return res.status(403).json({
-            answer: `Vous devez être connecté pour poser des questions à Coach Sylvie. Les comptes publics ont droit à ${LIMITE_PUBLIC_JOUR} questions par jour !`
+        return res.status(401).json({
+            answer: "Connectez-vous pour poser des questions à Coach Sylvie."
         });
     }
 
     try {
-        const sql = "SELECT id, ecole_id, questions_posees_aujourdhui, date_derniere_question FROM users WHERE id = ?";
-        const [results] = await db.query(sql, [userId]);
+        const [results] = await db.query(
+            "SELECT id, ecole_id FROM users WHERE id = ?",
+            [userId]
+        );
 
         if (results.length === 0) {
             return res.status(404).json({ answer: "Utilisateur non trouvé." });
@@ -177,19 +180,22 @@ async function verifierQuotaIA(req, res, next) {
         const estPartenaire = ecoleId !== 1;
         const limiteJour = estPartenaire ? LIMITE_PARTENAIRE_JOUR : LIMITE_PUBLIC_JOUR;
 
-        // Date du jour au format YYYY-MM-DD (fuseau Brazzaville / UTC+1)
+        // Date du jour à Brazzaville (UTC+1)
         const aujourdhui = new Date(Date.now() + 3600 * 1000).toISOString().split('T')[0];
-        const dateDerniere = user.date_derniere_question
-            ? new Date(new Date(user.date_derniere_question).getTime() + 3600 * 1000).toISOString().split('T')[0]
-            : null;
 
-        let questionsAujourdhui = user.questions_posees_aujourdhui || 0;
+        // Vérifie et incrémente en une seule requête
+        const [maj] = await db.query(
+            `UPDATE users SET
+               questions_posees_aujourdhui = IF(date_derniere_question = ?, COALESCE(questions_posees_aujourdhui, 0) + 1, 1),
+               date_derniere_question = ?
+             WHERE id = ?
+               AND (date_derniere_question IS NULL
+                    OR date_derniere_question <> ?
+                    OR COALESCE(questions_posees_aujourdhui, 0) < ?)`,
+            [aujourdhui, aujourdhui, user.id, aujourdhui, limiteJour]
+        );
 
-        if (dateDerniere !== aujourdhui) {
-            questionsAujourdhui = 0;
-        }
-
-        if (questionsAujourdhui >= limiteJour) {
+        if (maj.affectedRows === 0) {
             const messageLimite = estPartenaire
                 ? `Limite atteinte ! Vous avez posé vos ${limiteJour} questions autorisées aujourd'hui avec Coach Sylvie. Revenez demain pour continuer.`
                 : `Limite atteinte ! Vous avez posé vos ${limiteJour} questions gratuites aujourd'hui. Demandez à votre établissement de rejoindre MathsCollege pour passer à ${LIMITE_PARTENAIRE_JOUR} questions par jour !`;
@@ -197,17 +203,18 @@ async function verifierQuotaIA(req, res, next) {
             return res.status(429).json({ answer: messageLimite });
         }
 
-        const nouveauTotal = questionsAujourdhui + 1;
-        const updateSql = "UPDATE users SET questions_posees_aujourdhui = ?, date_derniere_question = ? WHERE id = ?";
-        await db.query(updateSql, [nouveauTotal, aujourdhui, user.id]);
+        const [[compteur]] = await db.query(
+            "SELECT questions_posees_aujourdhui AS total FROM users WHERE id = ?",
+            [user.id]
+        );
 
         req.userContext = {
             userId: user.id,
-            ecoleId: ecoleId,
-            estPartenaire: estPartenaire,
-            limiteJour: limiteJour,
-            questionsPosees: nouveauTotal,
-            questionsRestantes: limiteJour - nouveauTotal
+            ecoleId,
+            estPartenaire,
+            limiteJour,
+            questionsPosees: compteur.total,
+            questionsRestantes: Math.max(0, limiteJour - compteur.total)
         };
 
         next();
